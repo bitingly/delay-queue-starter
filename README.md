@@ -1,5 +1,11 @@
 # delay-queue-spring-boot-starter
 
+[![JitPack](https://jitpack.io/v/bitingly/delay-queue-starter.svg)](https://jitpack.io/#bitingly/delay-queue-starter)
+![Java](https://img.shields.io/badge/Java-17-orange)
+![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.x-green)
+![License](https://img.shields.io/badge/License-MIT-blue)
+![Tests](https://img.shields.io/badge/tests-15%20passing-brightgreen)
+
 > 基于 Redis ZSet 的延迟任务队列 Spring Boot Starter：一行依赖 + 一个处理器 Bean，在不引入 MQ 的前提下做延迟任务。
 
 本库抽取自一个体检预约系统的订单超时关闭实现（个人项目，已开源），保留了那套实现真正踩过坑的部分：
@@ -23,6 +29,23 @@
 | Redis 时间基准 | 到期判断、租约截止时间都由 `redis.call('TIME')` 计算，多机时钟漂移不影响领取 |
 | 自动配置 | 有 `StringRedisTemplate` 且实现了 `DelayTaskHandler` 才启动消费线程；只提交任务的实例零轮询 |
 | 可观测 | `size()` / `contains()` / `metrics()`；ACK 失败、处理器异常、Redis 故障都有明确日志 |
+
+---
+
+## 任务生命周期
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending: submit / submitAt 写入 ZSet(score = 到期毫秒)
+    Pending --> Claimed: score 已到期, CLAIM 把 score 改成 now + lease
+    Claimed --> Gone: ACK 且 score 仍等于本次 lease → ZREM
+    Claimed --> Pending: 租约到期(持有者进程崩溃), score 再次 ≤ now
+    Claimed --> Pending: handle 抛异常, REQUEUE 改回原到期时间
+    Pending --> [*]: cancel
+```
+
+图中两条回到 `Pending` 的边，就是这个库和"取走即删"实现的全部区别：
+**崩溃可恢复**、**失败可重试**，而任务不会被悄悄吞掉。
 
 ---
 
@@ -188,6 +211,20 @@ public interface DelayTaskHandler {
 
 ---
 
+## 和常见方案的取舍
+
+| 方案 | 延迟精度 | 崩溃后任务 | 运维成本 | 适合 |
+| --- | --- | --- | --- | --- |
+| **本库（ZSet + 租约）** | ≈ 轮询间隔（默认 1s） | **不丢**，租约到期被重领 | 只要 Redis | 万级以内、单/少量实例、不想到引入 MQ |
+| ZSet"取走即删" | 同上 | **丢**（删了没处理） | 只要 Redis | 允许丢任务的场景（极少） |
+| 定时扫表（每分钟扫一次到期数据） | 差（分钟级），且随数据量变慢 | 不丢 | 只要 DB | 精度要求低、数据量小 |
+| MQ 延迟消息（RabbitMQ / RocketMQ） | 好 | 不丢（有重投） | **要维护 MQ** | 十万级以上、需要多消费组/死信/顺序 |
+| JDK `DelayQueue` | 好 | **丢**（进程内存） | 无 | 单实例、允许重启即丢 |
+
+> 一句话：**不想为延迟任务引入 MQ，又要"崩了不丢"，就用这个库。**
+
+---
+
 ## 设计说明
 
 ### 1. 为什么不用 MQ
@@ -230,6 +267,35 @@ public interface DelayTaskHandler {
 ```
 
 代价是：**同一个任务可能被执行多次**（至少一次语义）。这就是下面第 3 点的原因。
+
+### 2.1 一次领取的完整时序（含崩溃恢复）
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as 实例 A
+    participant R as Redis (ZSet)
+    participant B as 实例 B
+
+    A->>R: CLAIM (batchSize)
+    Note over R: 用 redis.call('TIME') 取服务端时间<br/>取 score ≤ now 的成员<br/>把它们的 score 改成 now + lease
+    R-->>A: [{deadline, member, 原dueAt}, ...]
+    Note over A: 处理业务(这里可能被 kill -9)
+    alt 处理成功
+        A->>R: ACK(member, 本次 deadline)
+        R-->>A: 1 (ZREM,任务消失)
+    else 实例 A 在处理中被 kill -9
+        Note over R: score 停在 now+lease,到期后成员再次"可见"
+        B->>R: CLAIM
+        R-->>B: 同一个 member (新的 deadline2)
+        B->>R: ACK(member, deadline2)
+        R-->>B: 1
+        Note over A: A 恢复后拿旧 deadline 发 ACK → 返回 0<br/>不会把 B 正在处理的任务删掉
+    end
+```
+
+关键点：**"领取"不是删除，而是一次带时限的占用**；ACK 必须证明"我还是这次占用的持有者"，
+校验依据就是那条 score 里的 lease deadline。
 
 ### 3. ACK 校验：防止旧持有者删掉别人的任务
 
